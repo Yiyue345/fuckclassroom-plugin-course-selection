@@ -50,7 +50,11 @@ class SelectionSessionMixin:
         meta = self._read_json(self.session_meta_path, default={})
         saved_mode = self._saved_access_mode()
         if saved_mode != access.mode:
-            saved_label = _selection_access(saved_mode).label
+            from fuckclassroom.core.dev_source import active_mock_base_url
+            saved_label = _selection_access(
+                saved_mode,
+                mock_base_url=active_mock_base_url(self.config.data_dir),
+            ).label
             return WebVpnSessionStatus(
                 False,
                 f"当前检测为{access.label}，已保存的是{saved_label}会话，请重新登录",
@@ -100,14 +104,22 @@ class SelectionSessionMixin:
         *,
         auto_relogin: bool = True,
     ) -> WebVpnSessionStatus:
-        from fuckclassroom.auth.webvpn_storage import session_generation
-        if session_generation(self.storage_state_path)[1]:
+        broker = getattr(self, "_webvpn_session", None)
+        if broker is not None and broker.get_status().state == "logged_out":
             return WebVpnSessionStatus(False, "已主动退出 WebVPN，请手动重新连接")
         with self._login_lock:
             deadline = time.monotonic() + max(1.0, timeout_ms / 1000)
             status = self._verify_saved_session_once(min(timeout_ms, 5_000))
             if status.is_valid is True or not auto_relogin:
                 return status
+            access = self._selection_access()
+            if access.mode == "mock":
+                try:
+                    self._login_mock_source(access, timeout_seconds=max(2.0, min(timeout_ms / 1000, 10.0)))
+                except CourseSelectionApiError as exc:
+                    self._write_session_check(_session_check(False, f"模拟源自动登录失败：{exc}", access.home_url))
+                    return self.get_session_status()
+                return self._verify_saved_session_once(min(timeout_ms, 5_000))
             try:
                 credentials = self.credential_store.load()
             except CredentialStoreError as exc:
@@ -188,6 +200,7 @@ class SelectionSessionMixin:
         force_interactive: bool = False,
     ) -> str:
         self._ensure_session_dir()
+        # A user-initiated login may resume an explicitly logged-out gateway.
         # login_for_web represents an explicit user-triggered login even when
         # it first tries saved credentials headlessly (force_interactive=False).
         broker = getattr(self, "_webvpn_session", None)
@@ -198,6 +211,12 @@ class SelectionSessionMixin:
             begin_session(self.storage_state_path)
         _report(progress, 1, "正在等待其他登录流程结束")
         with self._login_lock:
+            access = self._selection_access(force=True)
+            if access.mode == "mock":
+                _report(progress, 20, "正在连接开发模拟源并建立教务会话")
+                self._login_mock_source(access, timeout_seconds=max(2.0, min(timeout_ms / 1000, 15.0)))
+                _report(progress, 100, f"{access.label}教务会话已就绪")
+                return "/selection"
             try:
                 credentials = self.credential_store.load()
             except CredentialStoreError as exc:
@@ -209,7 +228,6 @@ class SelectionSessionMixin:
                     credentials,
                     reuse_saved_session=False,
                 )
-            access = self._selection_access(force=True)
             if credentials:
                 _report(progress, 5, "正在使用保存的账号自动登录本科教务")
                 try:
@@ -405,6 +423,62 @@ class SelectionSessionMixin:
                 raise CourseSelectionApiError("自动登录等待超时")
             finally:
                 browser.close()
+
+    def _login_mock_source(self, access: SelectionAccess, *, timeout_seconds: float = 10.0) -> None:
+        from fuckclassroom.auth.webvpn_storage import WebVpnSessionError, begin_session, save_storage_state
+
+        self._ensure_session_dir()
+        self._invalidate_selection_token()
+        jar = CookieJar()
+        opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(jar))
+        content, _, final_url = self._request_selection_bytes(
+            opener,
+            access.login_url,
+            timeout_seconds=timeout_seconds,
+            accept="text/html,application/xhtml+xml,application/json",
+        )
+        preview = content[:5000].decode("utf-8", errors="ignore").lower()
+        combined = f"{final_url} {preview}"
+        if "/student/home" not in combined and JW_INTERNAL_HOST not in combined:
+            raise CourseSelectionApiError("开发模拟源未返回有效的教务首页")
+        cookies = [
+            {
+                "name": cookie.name,
+                "domain": cookie.domain or (urlparse(access.home_url).hostname or "127.0.0.1"),
+                "path": cookie.path or "/",
+                "value": cookie.value,
+                "expires": cookie.expires if cookie.expires is not None else -1,
+                "secure": bool(cookie.secure),
+                "httpOnly": False,
+                "sameSite": "Lax",
+            }
+            for cookie in jar
+        ]
+        if not cookies:
+            cookies.append(
+                {
+                    "name": "SESSION",
+                    "domain": urlparse(access.home_url).hostname or "127.0.0.1",
+                    "path": "/",
+                    "value": "fc-mock-academic-session",
+                    "expires": -1,
+                    "secure": False,
+                    "httpOnly": False,
+                    "sameSite": "Lax",
+                }
+            )
+        generation = begin_session(self.storage_state_path)
+        try:
+            save_storage_state(
+                self.storage_state_path,
+                {"cookies": cookies, "origins": []},
+                expected_generation=generation,
+            )
+        except WebVpnSessionError as exc:
+            raise CourseSelectionApiError(str(exc)) from exc
+        self._write_session_meta(final_url)
+        self._write_session_check(_session_check(True, f"{access.label}教务会话有效", final_url))
+        self._write_access_mode("mock")
 
     def _new_login_context(self, browser: Any, *, reuse_saved_session: bool = True) -> Any:
         from fuckclassroom.auth.webvpn_storage import new_browser_context

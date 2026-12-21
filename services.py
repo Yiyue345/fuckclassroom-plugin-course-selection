@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from contextlib import contextmanager
@@ -9,12 +10,11 @@ from typing import Any
 
 from fuckclassroom.core.atomic import atomic_write_text
 from fuckclassroom.core.plugins import PluginContext
+from .models import CourseSelectionApiError, SelectionBatch
 from .assistant import CourseSelectionAssistant
 from .automation import AutoSelectionJob
-from .models import CourseSelectionApiError, SelectionBatch
-from .proxy import Hy2ProxyManager
 from fuckclassroom.plugins.process_runtime import ProcessPluginError, ProcessPluginHost
-from fuckclassroom.plugins.rpc import PLUGIN_RPC_API_VERSION
+from fuckclassroom.plugins.rpc import PLUGIN_RPC_API_VERSION, PluginRpcRegistry
 
 
 class CourseSelectionProcessFacade:
@@ -162,6 +162,15 @@ class CourseSelectionProcessFacade:
         page_size: int = 50,
         timeout_ms: int = 60_000,
     ) -> dict[str, Any]:
+        result = self.fetch_catalog_page(filters, page=page, page_size=page_size, timeout_ms=timeout_ms)
+        courses = result.get("courses")
+        if isinstance(courses, list):
+            self._remember_catalog_courses(
+                [item for item in courses if isinstance(item, dict)]
+            )
+        return result
+
+    def fetch_catalog_page(self, filters, *, page, page_size, timeout_ms=60_000):
         result = self._call(
             "selection.catalog.query",
             {
@@ -174,11 +183,6 @@ class CourseSelectionProcessFacade:
         )
         if not isinstance(result, dict):
             raise CourseSelectionApiError("选课 Worker 返回格式错误")
-        courses = result.get("courses")
-        if isinstance(courses, list):
-            self._remember_catalog_courses(
-                [item for item in courses if isinstance(item, dict)]
-            )
         return result
 
     def query_course_catalog_teachers(
@@ -386,30 +390,35 @@ class AutoSelectionProcessProxy:
                     _AUTO_SELECTION_OWNER = None
             raise
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         global _AUTO_SELECTION_OWNER, _AUTO_SELECTION_PENDING
-        next_owner = None
-        should_stop = False
         with _AUTO_SELECTION_HANDOFF_LOCK:
             if _AUTO_SELECTION_PENDING is self:
                 _AUTO_SELECTION_PENDING = None
-            if _AUTO_SELECTION_OWNER is self:
-                should_stop = True
-            elif not should_stop:
-                return
+            if _AUTO_SELECTION_OWNER is not self:
+                return True
+        result = self._call("selection.auto.stop", timeout=15)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise RuntimeError("定时选课 Worker 停止响应无效")
+        if "drained" not in result:
+            # A legacy acknowledgment cannot certify a live subprocess.
+            if getattr(self.host, "running", False):
+                raise RuntimeError("定时选课 Worker 未报告是否完成退出")
+        elif result["drained"] is not True:
+            return False
+        self._release_owner()
+        return True
 
-        if should_stop:
-            try:
-                self._call("selection.auto.stop", timeout=15)
-            except RuntimeError:
-                pass
-
+    def _release_owner(self) -> None:
+        global _AUTO_SELECTION_OWNER, _AUTO_SELECTION_PENDING
         with _AUTO_SELECTION_HANDOFF_LOCK:
-            if _AUTO_SELECTION_OWNER is self:
-                _AUTO_SELECTION_OWNER = None
-            if _AUTO_SELECTION_PENDING is not None:
-                next_owner = _AUTO_SELECTION_PENDING
+            if _AUTO_SELECTION_PENDING is self:
                 _AUTO_SELECTION_PENDING = None
+            if _AUTO_SELECTION_OWNER is not self:
+                return
+            _AUTO_SELECTION_OWNER = None
+            next_owner = _AUTO_SELECTION_PENDING
+            _AUTO_SELECTION_PENDING = None
 
         if next_owner is not None:
             next_owner.start()
@@ -430,6 +439,12 @@ class AutoSelectionProcessProxy:
         if not isinstance(result, dict) or not isinstance(result.get("job"), dict):
             raise ValueError("定时选课 Worker 返回格式错误")
         return AutoSelectionJob(**result["job"]), bool(result.get("created"))
+
+    def get_state(self) -> dict[str, Any]:
+        result = self._call("selection.auto.status")
+        if not isinstance(result, dict) or not isinstance(result.get("jobs"), list):
+            raise RuntimeError("定时选课 Worker 返回格式错误")
+        return result
 
     def list_jobs(self) -> list[dict[str, Any]]:
         result = self._call("selection.auto.list")
@@ -480,34 +495,18 @@ def _clean_worker_error(message: str) -> str:
 
 
 def setup_services(context: PluginContext) -> None:
+    from fuckclassroom.auth.academic import get_academic_session
+    import sys; host_services = sys.modules[__name__]
+
     config = context.config
     services = context.services
-    local = services.maybe("academic_session")
-    hy2_proxy = services.maybe("hy2_proxy")
-    if local is None:
-        if hy2_proxy is None:
-            hy2_proxy = Hy2ProxyManager(config)
-            services.add("hy2_proxy", hy2_proxy)
-        local = CourseSelectionAssistant(
-            config,
-            hy2_proxy=hy2_proxy,
-            credential_store=services.get("credential_store"),
-            verification_broker=services.get("verification_broker"),
-            login_lock=services.get("login_lock"),
-        )
-        services.add("academic_session", local)
-    elif hy2_proxy is None:
-        hy2_proxy = getattr(local, "hy2_proxy", None) or Hy2ProxyManager(config)
-        services.add("hy2_proxy", hy2_proxy)
-    # Coordinate login and generation checks even when selection is installed
-    # as an external plugin; lab_selection can share the same core service.
-    local._webvpn_session = services.get("webvpn_session")
+    local = get_academic_session(context)
     host = ProcessPluginHost(
         plugin_id="course-selection-worker",
         root=Path(__file__).resolve().parent,
         entry="worker.py",
         data_dir=Path(config.data_dir),
-        rpc_registry=services.get("plugin_rpc"),
+        rpc_registry=services.maybe("plugin_rpc") or PluginRpcRegistry(),
         rpc_api_version=PLUGIN_RPC_API_VERSION,
         rpc_permissions=(
             "internal.selection.session.ensure",
@@ -516,12 +515,17 @@ def setup_services(context: PluginContext) -> None:
         ),
     )
     facade = CourseSelectionProcessFacade(local, host)
-    auto_selection = AutoSelectionProcessProxy(host)
+    # Installed generations have separate module namespaces. Use one host owner.
+    auto_selection = host_services.AutoSelectionProcessProxy(host)
 
     services.add("course_selection_process_host", host)
     services.add("course_selection_local", local)
     services.add("course_selection", facade)
     services.add("auto_selection", auto_selection)
+
+    from .desktop import register_rpc
+
+    register_rpc(context)
 
 
 async def startup(context: PluginContext) -> None:
@@ -529,7 +533,14 @@ async def startup(context: PluginContext) -> None:
 
 
 async def shutdown(context: PluginContext) -> None:
-    await context.services.get("course_selection_process_host").stop()
+    host = context.services.get("course_selection_process_host")
+    auto = context.services.get("auto_selection")
+    try:
+        while host.running and (await asyncio.to_thread(auto.stop)) is False:
+            await asyncio.sleep(0.1)
+    finally:
+        await host.stop()
+        await asyncio.to_thread(auto._release_owner)
 
 
 __all__ = [

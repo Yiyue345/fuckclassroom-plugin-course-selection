@@ -44,7 +44,8 @@ class CourseSelectionAssistant(
     ) -> None:
         self.config = config or AppConfig()
         self.hy2_proxy = hy2_proxy or Hy2ProxyManager(self.config)
-        self.session_dir = self.config.data_dir / "webvpn"
+        from fuckclassroom.core.dev_source import academic_storage_root
+        self.session_dir = academic_storage_root(self.config.data_dir) / "webvpn"
         self.credential_store = credential_store or SelectionCredentialStore(
             self.session_dir / "credentials.json"
         )

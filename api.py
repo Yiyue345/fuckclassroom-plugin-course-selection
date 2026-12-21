@@ -216,7 +216,11 @@ class SelectionApiMixin:
         self._http_session.generation = generation
         saved_mode = self._saved_access_mode()
         if saved_mode != access.mode:
-            saved_label = _selection_access(saved_mode).label
+            from fuckclassroom.core.dev_source import active_mock_base_url
+            saved_label = _selection_access(
+                saved_mode,
+                mock_base_url=active_mock_base_url(self.config.data_dir),
+            ).label
             raise CourseSelectionApiError(
                 f"当前为{access.label}，保存的是{saved_label}会话，请重新登录"
             )
@@ -253,7 +257,9 @@ class SelectionApiMixin:
                 )
             )
         handlers: list[Any] = [HTTPCookieProcessor(jar)]
-        if access.mode == "hy2":
+        if access.mode == "mock":
+            handlers.insert(0, ProxyHandler({}))
+        elif access.mode == "hy2":
             try:
                 proxy_url = self.hy2_proxy.ensure_started()
             except Hy2ProxyError as exc:

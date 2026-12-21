@@ -5,8 +5,8 @@ from pathlib import Path
 
 from fuckclassroom.core.config import AppConfig
 from .assistant import CourseSelectionAssistant
-from .automation import AutoSelectionService
 from .models import SelectionBatch, WebVpnSessionStatus
+from .automation import AutoSelectionService
 from .proxy import Hy2ProxyError
 
 
@@ -54,7 +54,7 @@ class _WorkerSelectionAssistant(CourseSelectionAssistant):
         if not isinstance(payload, dict):
             return "webvpn"
         mode = str(payload.get("mode") or "webvpn")
-        return mode if mode in {"campus", "public", "hy2", "webvpn"} else "webvpn"
+        return mode if mode in {"campus", "public", "hy2", "webvpn", "mock"} else "webvpn"
 
 
 _assistant: _WorkerSelectionAssistant | None = None
@@ -69,7 +69,7 @@ def _state(context):
         settings = AppConfig(data_dir=context.data_dir)._settings()
         _auto = AutoSelectionService(
             _assistant,
-            Path(context.data_dir) / "webvpn" / "auto_selection_jobs.json",
+            _assistant.session_dir / "auto_selection_jobs.json",
             retry_seconds=settings.auto_selection_retry_seconds,
             session_retry_seconds=settings.auto_selection_session_retry_seconds,
             capacity_retry_seconds=settings.auto_selection_capacity_retry_seconds,
@@ -196,8 +196,7 @@ def handle_call(method, params, context, progress):
         auto.start()
         return {"ok": True}
     if method == "selection.auto.stop":
-        auto.stop()
-        return {"ok": True}
+        return {"ok": True, "drained": auto.stop()}
     if method == "selection.auto.add":
         course = params.get("course")
         batch = params.get("batch")
@@ -207,6 +206,11 @@ def handle_call(method, params, context, progress):
             batch if isinstance(batch, dict) else None,
         )
         return {"job": asdict(job), "created": created}
+    if method == "selection.auto.status":
+        return {
+            "jobs": auto.list_jobs(),
+            "running": bool(auto._thread and auto._thread.is_alive() and not auto._stop.is_set()),
+        }
     if method == "selection.auto.list":
         return auto.list_jobs()
     if method == "selection.auto.active_lesson_ids":

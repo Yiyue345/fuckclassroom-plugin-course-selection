@@ -1,10 +1,10 @@
 {
   "id": "course_selection",
   "name": "本科选课",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "api_version": 1,
-  "app_requires": ">=0.1,<0.3",
-  "description": "本科选课、全校开课、定时选课与 Hy2 访问能力。",
+  "app_requires": ">=0.3.0.dev0",
+  "description": "查看本科选课信息、管理定时选课和教务代理。",
   "requires": [
     "core_ui"
   ],
@@ -20,5 +20,92 @@
   "entry": "plugin.py",
   "route_prefix": null,
   "rpc_api_version": null,
-  "rpc_permissions": []
+  "rpc_permissions": [],
+  "order": 20,
+  "ui_modes": [
+    "desktop",
+    "web"
+  ],
+  "ui": {
+    "api_version": 1,
+    "micro_slots": [
+      {
+        "icon": "refresh-cw",
+        "id": "refresh-info",
+        "label": "刷新选课信息",
+        "rpc_method": "course_selection.refresh_info",
+        "slot": "course_selection.actions"
+      },
+      {
+        "icon": "network",
+        "id": "toggle-hy2",
+        "label": "切换 Hy2 教务代理",
+        "rpc_method": "course_selection.toggle_hy2",
+        "slot": "course_selection.actions"
+      }
+    ],
+    "nav_items": [
+      {
+        "icon": "calendar-check",
+        "id": "course-selection",
+        "label": "选课中心",
+        "route": "/course-selection"
+      }
+    ],
+    "page": {
+      "entry": "ui/index.html",
+      "keep_alive": true,
+      "media_capabilities": []
+    },
+    "settings_sections": [
+      {
+        "fields": [
+          {
+            "description": "",
+            "label": "普通失败重试（秒）",
+            "max": 3600,
+            "min": 5,
+            "name": "auto_selection_retry_seconds",
+            "type": "number"
+          },
+          {
+            "description": "",
+            "label": "会话恢复重试（秒）",
+            "max": 3600,
+            "min": 15,
+            "name": "auto_selection_session_retry_seconds",
+            "type": "number"
+          },
+          {
+            "description": "",
+            "label": "满课人数监测（秒）",
+            "max": 3600,
+            "min": 15,
+            "name": "auto_selection_capacity_retry_seconds",
+            "type": "number"
+          },
+          {
+            "description": "每行一个教学班名称，最多 20 个",
+            "label": "目标教学班名称",
+            "name": "catalog_lesson_name_targets",
+            "type": "string_list"
+          }
+        ],
+        "id": "auto-selection",
+        "label": "定时选课"
+      },
+      {
+        "fields": [
+          {
+            "description": "",
+            "label": "启用 Hy2 教务代理",
+            "name": "hy2_enabled",
+            "type": "boolean"
+          }
+        ],
+        "id": "selection-network",
+        "label": "教务访问"
+      }
+    ]
+  }
 }

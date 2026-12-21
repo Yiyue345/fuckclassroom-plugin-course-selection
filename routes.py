@@ -1,66 +1,23 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from urllib.parse import parse_qs, quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from .assistant import CourseSelectionAssistant
-from .helpers import _group_plan_courses
 from .models import CourseSelectionApiError, SELECTION_INFO_VIEWS, SelectionTarget
-
-
-def _resolve_catalog_queue_batch(
-    batches: list[dict[str, object]],
-    batch_key: str,
-) -> dict[str, object] | None:
-    if batch_key == "pending":
-        return None
-    try:
-        student_id_text, turn_id_text = batch_key.split(":", 1)
-        student_id = int(student_id_text)
-        turn_id = int(turn_id_text)
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise ValueError("请选择有效的定时选课批次") from exc
-
-    batch = next(
-        (
-            item
-            for item in batches
-            if str(item.get("student_id") or "") == str(student_id)
-            and str(item.get("turn_id") or "") == str(turn_id)
-        ),
-        None,
-    )
-    if batch is None:
-        raise ValueError("所选定时选课批次已不可用，请刷新后重试")
-    return dict(batch)
-
-
-def _login_and_refresh_selection_info(
-    course_selection: CourseSelectionAssistant,
-    progress: Callable[[int, str], None],
-) -> str:
-    def login_progress(value: int, message: str) -> None:
-        progress(round(value * 0.7), message)
-
-    def refresh_progress(value: int, message: str) -> None:
-        progress(70 + round(value * 0.3), message)
-
-    result_url = course_selection.login_for_web(
-        progress=login_progress,
-        force_interactive=True,
-    )
-    return course_selection.refresh_selection_info_for_web(
-        progress=refresh_progress,
-        result_url=result_url,
-    )
-
-
-def _run_for_result(operation, result_url: str) -> str:
-    operation()
-    return result_url
+from .catalog import query_legacy_catalog
+from .operations import (
+    _login_and_refresh_selection_info,  # legacy import
+    _resolve_catalog_queue_batch,  # legacy import
+    _run_for_result,
+    queue_catalog_course,
+    queue_info_course,
+    selection_info_url,
+    load_selection_view,
+    start_info_refresh,
+    start_login,
+)
 
 
 def register_routes(
@@ -105,6 +62,7 @@ def register_routes(
             },
         )
 
+    @router.get("/api/v1/plugins/course_selection/catalog/search")
     @router.get("/api/selection/catalog")
     def selection_catalog_api(request: Request) -> JSONResponse:
         allowed = {
@@ -140,59 +98,24 @@ def register_routes(
         try:
             page = int(request.query_params.get("page", "1"))
             page_size = int(request.query_params.get("page_size", "50"))
-            targets = settings_store.load().catalog_lesson_name_targets
-            targets_only = request.query_params.get("targets_only") == "1" and bool(targets)
-            if targets_only and targets:
-                merged: dict[int, dict[str, object]] = {}
-                first_result = None
-                for target in targets:
-                    target_filters = dict(filters)
-                    target_filters["lesson_name"] = target
-                    result = course_selection.query_whole_school_courses(
-                        target_filters,
-                        page=1,
-                        page_size=100,
-                    )
-                    if first_result is None:
-                        first_result = result
-                    for course in result["courses"]:
-                        lesson_id = course.get("lesson_id")
-                        if isinstance(lesson_id, int):
-                            merged[lesson_id] = course
-                result = first_result or course_selection.query_whole_school_courses(
-                    filters,
-                    page=1,
-                    page_size=20,
-                )
-                result["courses"] = list(merged.values())
-                total = len(result["courses"])
-                result["pagination"] = {
-                    "page": 1,
-                    "page_size": total or 1,
-                    "total": total,
-                    "pages": 1,
-                }
-            else:
-                result = course_selection.query_whole_school_courses(
-                    filters,
-                    page=page,
-                    page_size=page_size,
-                )
-            queued_ids = auto_selection.active_lesson_ids()
-            for course in result["courses"]:
-                lesson_name = str(course.get("lesson_name") or "").casefold()
-                course["matched_targets"] = [
-                    target for target in targets if target.casefold() in lesson_name
-                ]
-                course["is_queued"] = course.get("lesson_id") in queued_ids
-            selection_info = course_selection.get_selection_info("all")
-            result["selection_batches"] = selection_info.batches
-            result["targets"] = list(targets)
-            result["targets_only"] = targets_only
+            desktop = request.url.path.startswith("/api/v1/")
+            if desktop and (page < 1 or not 1 <= page_size <= 200 or len(filters["periods"]) > 40
+                            or any(len(value) > 200 for _, value in request.query_params.multi_items())):
+                raise HTTPException(400, "筛选条件或分页无效")
+            result = query_legacy_catalog(
+                course_selection, auto_selection, filters,
+                page=page, page_size=page_size,
+                targets=settings_store.load().catalog_lesson_name_targets,
+                targets_only=request.query_params.get("targets_only") == "1",
+            )
+            if desktop:
+                from .desktop import _public_data
+                result = _public_data({key: result.get(key) for key in ("courses", "options", "pagination")})
             return JSONResponse(result)
         except (CourseSelectionApiError, RuntimeError, TypeError, ValueError) as exc:
             return JSONResponse({"detail": str(exc)}, status_code=409)
 
+    @router.get("/api/v1/plugins/course_selection/catalog/teachers")
     @router.get("/api/selection/catalog/teachers")
     def selection_catalog_teachers_api(q: str = "") -> JSONResponse:
         try:
@@ -232,11 +155,8 @@ def register_routes(
         parsed = parse_qs(body, keep_blank_values=True)
         try:
             lesson_id = int((parsed.get("lesson_id") or [""])[-1])
-            course = course_selection.get_cached_catalog_course(lesson_id)
             batch_key = (parsed.get("batch_key") or [""])[-1]
-            batches = course_selection.get_selection_info("all").batches
-            batch = _resolve_catalog_queue_batch(batches, batch_key)
-            job, created = auto_selection.add_job(lesson_id, course, batch)
+            job, created = queue_catalog_course(course_selection, auto_selection, lesson_id, batch_key)
         except (TypeError, ValueError) as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
         return JSONResponse(
@@ -257,12 +177,7 @@ def register_routes(
         return _selection_info_response(request, view)
 
     def _selection_info_response(request: Request, view: str) -> HTMLResponse:
-        info = course_selection.get_selection_info(view)
-        course_sections = (
-            _group_plan_courses(info.courses)
-            if info.active_view == "major-plan"
-            else [{"label": "", "courses": info.courses}]
-        )
+        info, course_sections = load_selection_view(course_selection, view)
         return templates.TemplateResponse(
             request,
             "selection/info.html",
@@ -300,22 +215,7 @@ def register_routes(
         raw_lesson_id = (parsed.get("lesson_id") or [""])[-1]
         try:
             lesson_id = int(raw_lesson_id)
-            info = course_selection.get_selection_info("all")
-            batch = info.current_batch
-            course = next(
-                (
-                    item
-                    for courses in info.sections.values()
-                    for item in courses
-                    if isinstance(item, dict) and item.get("lesson_id") == lesson_id
-                ),
-                None,
-            )
-            if batch is None:
-                raise ValueError("尚未缓存选课批次，请先刷新课程")
-            if course is None:
-                raise ValueError("缓存中找不到这门课，请先刷新课程")
-            job, created = auto_selection.add_job(lesson_id, course, batch)
+            job, created = queue_info_course(course_selection, auto_selection, lesson_id)
         except (TypeError, ValueError) as exc:
             if "application/json" in request.headers.get("accept", ""):
                 return JSONResponse({"detail": str(exc)}, status_code=400)
@@ -358,29 +258,15 @@ def register_routes(
         body = (await request.body()).decode("utf-8", errors="replace")
         parsed = parse_qs(body, keep_blank_values=True)
         view = (parsed.get("view") or ["major-plan"])[-1]
-        result_url = f"/selection/info/{view}" if view in SELECTION_INFO_VIEWS and view != "major-plan" else "/selection/info"
+        result_url = selection_info_url(view)
         batch_key = (parsed.get("batch_key") or [""])[-1].strip()
-        student_id = None
-        turn_id = None
-        if batch_key:
-            try:
-                raw_student_id, raw_turn_id = batch_key.split(":", 1)
-                student_id = int(raw_student_id)
-                turn_id = int(raw_turn_id)
-            except (TypeError, ValueError):
-                detail = "选课批次无效，请重新选择"
-                if "application/json" in request.headers.get("accept", ""):
-                    return JSONResponse({"detail": detail}, status_code=400)
-                return RedirectResponse(f"{result_url}?select_error={quote(detail)}", status_code=303)
-        task = task_manager.start(
-            "切换选课批次" if batch_key else "刷新选课信息",
-            lambda progress: course_selection.refresh_selection_info_for_web(
-                progress=progress,
-                result_url=result_url,
-                student_id=student_id,
-                turn_id=turn_id,
-            ),
-        )
+        try:
+            task = start_info_refresh(course_selection, task_manager, view, batch_key)
+        except ValueError as exc:
+            detail = str(exc)
+            if "application/json" in request.headers.get("accept", ""):
+                return JSONResponse({"detail": detail}, status_code=400)
+            return RedirectResponse(f"{result_url}?select_error={quote(detail)}", status_code=303)
         if "application/json" in request.headers.get("accept", ""):
             return JSONResponse(
                 {
@@ -414,7 +300,7 @@ def register_routes(
             if "application/json" in request.headers.get("accept", ""):
                 return JSONResponse({"detail": "课程编号无效"}, status_code=400)
             return RedirectResponse(f"/selection/info?select_error={quote('课程编号无效')}", status_code=303)
-        result_url = f"/selection/info/{view}" if view in SELECTION_INFO_VIEWS and view != "major-plan" else "/selection/info"
+        result_url = selection_info_url(view)
         task = task_manager.start(
             "选择缓存课程",
             lambda progress: course_selection.select_cached_lesson_for_web(lesson_id, progress=progress, result_url=result_url),
@@ -439,7 +325,7 @@ def register_routes(
             if "application/json" in request.headers.get("accept", ""):
                 return JSONResponse({"detail": "课程编号无效"}, status_code=400)
             return RedirectResponse(f"/selection/info/selected?select_error={quote('课程编号无效')}", status_code=303)
-        result_url = f"/selection/info/{view}" if view in SELECTION_INFO_VIEWS and view != "major-plan" else "/selection/info"
+        result_url = selection_info_url(view)
         task = task_manager.start(
             "退选缓存课程",
             lambda progress: course_selection.drop_cached_lesson_for_web(lesson_id, progress=progress, result_url=result_url),
@@ -454,13 +340,7 @@ def register_routes(
 
     @router.post("/selection/login")
     def start_webvpn_login(request: Request) -> Response:
-        task = task_manager.start(
-            "本科教务登录",
-            lambda progress: _run_for_result(
-                lambda: _login_and_refresh_selection_info(course_selection, progress),
-                "/accounts#selection-session",
-            ),
-        )
+        task = start_login(course_selection, task_manager)
         return task_started_response(request, task, "/accounts#selection-session")
 
     @router.post("/selection/open")
@@ -590,6 +470,9 @@ def build_router(context) -> APIRouter:
         hy2_proxy=services.get("hy2_proxy"),
         task_started_response=task_started_response,
     )
+    from .desktop import build_desktop_router
+
+    router.include_router(build_desktop_router(context))
     return router
 
 

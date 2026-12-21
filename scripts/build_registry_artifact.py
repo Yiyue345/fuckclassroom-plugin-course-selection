@@ -21,8 +21,9 @@ ROOT_FILES = (
     "assistant.py", "api.py", "automation.py", "browser.py", "catalog.py",
     "helpers.py", "hy2_prebuilt.py", "models.py", "proxy.py", "session.py",
     "requirements.txt", "README.md",
+    "desktop.py", "operations.py",
 )
-TREE_DIRS = ("templates", "static", "rust_module")
+TREE_DIRS = ("templates", "static", "rust_module", "ui",)
 
 
 def validate_manifest(manifest: dict[str, object], version: str) -> None:

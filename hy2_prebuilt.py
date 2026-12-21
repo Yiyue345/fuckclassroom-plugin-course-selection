@@ -38,7 +38,8 @@ def source_fingerprint(source_dir: Path) -> str:
         relative = path.relative_to(source_dir).as_posix().encode("utf-8")
         digest.update(relative)
         digest.update(b"\0")
-        digest.update(path.read_bytes())
+        # Git can check out these text sources as CRLF. CI packages against LF.
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
         digest.update(b"\0")
     return digest.hexdigest()
 

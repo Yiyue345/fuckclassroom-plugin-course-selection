@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -10,6 +11,7 @@ from uuid import uuid4
 
 from fuckclassroom.core.atomic import atomic_write_text
 from .assistant import CourseSelectionAssistant
+from .helpers import _extract_selected_lesson_ids
 from .models import SelectionBatch
 
 
@@ -24,6 +26,7 @@ ACTIVE_STATUSES = {
     "attempting",
 }
 TERMINAL_STATUSES = {"selected", "full", "failed", "expired", "cancelled"}
+_STOP_TIMEOUT_SECONDS = 5.0
 STATUS_LABELS = {
     "scheduled": "等待开始",
     "waiting_batch": "等待选课批次",
@@ -94,6 +97,7 @@ class AutoSelectionService:
         self.capacity_retry_seconds = max(15.0, capacity_retry_seconds)
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
         self._lock = threading.RLock()
+        self._run_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -113,9 +117,11 @@ class AutoSelectionService:
         self._wake.set()
 
     def start(self) -> None:
-        with self._lock:
+        with self._run_lock, self._lock:
             if self._thread and self._thread.is_alive():
                 return
+            # The worker may have loaded state before owning the scheduler.
+            self._jobs = self._load_jobs()
             self._stop.clear()
             self._thread = threading.Thread(
                 target=self._worker,
@@ -124,12 +130,20 @@ class AutoSelectionService:
             )
             self._thread.start()
 
-    def stop(self) -> None:
-        self._stop.set()
-        self._wake.set()
-        thread = self._thread
+    def stop(self) -> bool:
+        deadline = time.monotonic() + _STOP_TIMEOUT_SECONDS
+        with self._lock:
+            self._stop.set()
+            self._wake.set()
+            thread = self._thread
         if thread and thread.is_alive():
-            thread.join(timeout=5)
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
+                return False
+        if not self._run_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            return False
+        self._run_lock.release()
+        return True
 
     def add_job(
         self,
@@ -295,6 +309,14 @@ class AutoSelectionService:
             self._save_jobs()
 
     def run_due_once(self) -> bool:
+        if not self._run_lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._stop.is_set() and self._run_due_once()
+        finally:
+            self._run_lock.release()
+
+    def _run_due_once(self) -> bool:
         now = self._now()
         with self._lock:
             changed = self._expire_jobs(now)
@@ -308,6 +330,7 @@ class AutoSelectionService:
                         "retrying",
                         "waiting_session",
                         "waiting_capacity",
+                        "attempting",
                     }
                     and (_parse_time(job.next_attempt_at) or now) <= now
                 ),
@@ -317,6 +340,7 @@ class AutoSelectionService:
                 if changed:
                     self._save_jobs()
                 return False
+            recovered_attempt = due.status == "attempting"
             if due.status == "waiting_batch":
                 due.status = "checking_batch"
                 due.message = "正在检查正式选课批次"
@@ -327,7 +351,7 @@ class AutoSelectionService:
             else:
                 pending_job_id = ""
             monitor_capacity = due.monitor_capacity
-            if not pending_job_id:
+            if not pending_job_id and not recovered_attempt:
                 due.status = "checking_capacity" if monitor_capacity else "attempting"
                 if monitor_capacity:
                     due.capacity_checks += 1
@@ -352,6 +376,10 @@ class AutoSelectionService:
                 start_at=due.start_at,
                 end_at=due.end_at,
             )
+
+        if recovered_attempt:
+            self._recover_attempt(job_id, lesson_id, batch)
+            return True
 
         if pending_job_id:
             try:
@@ -492,6 +520,41 @@ class AutoSelectionService:
             self._save_jobs()
         return True
 
+    def _recover_attempt(self, job_id: str, lesson_id: int, batch: SelectionBatch) -> None:
+        try:
+            with self.assistant._selection_action_lock:
+                opener, jar = self.assistant._selection_http_client()
+                token = self.assistant._fetch_selection_token(opener, 60.0)
+                payload = self.assistant._request_selection_json(
+                    opener, token, f"/selected-lessons/{batch.turn_id}/{batch.student_id}",
+                    timeout_seconds=60.0,
+                )
+                rows = payload.get("data") if isinstance(payload, dict) else payload
+                if not isinstance(rows, list):
+                    raise ValueError("教务接口未返回已选课程列表")
+                selected = lesson_id in _extract_selected_lesson_ids(rows)
+                self.assistant._persist_selection_cookies(jar)
+        except Exception as exc:
+            outcome, message, delay = _classify_error(
+                str(exc), self.retry_seconds, self.session_retry_seconds, self.capacity_retry_seconds,
+            )
+            _, message, _ = self._recover_session_if_needed(
+                outcome, message, delay, monitor_capacity=False,
+            )
+            status = "attempting"
+            message = f"暂时无法确认上次提交结果，将继续核对已选课程：{message}"
+            next_attempt = self._now() + timedelta(seconds=self.session_retry_seconds)
+        else:
+            status = "selected" if selected else "retrying"
+            message = "课程已在已选列表中，任务已停止" if selected else "已确认课程尚未选中，等待重试"
+            next_attempt = None if selected else self._now()
+
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None and job.status == "attempting":
+                self._set_state(job, status, message, next_attempt_at=next_attempt)
+                self._save_jobs()
+
     def _recover_session_if_needed(
         self,
         outcome: str,
@@ -540,7 +603,7 @@ class AutoSelectionService:
             next_times = [
                 parsed
                 for job in self._jobs.values()
-                if job.status in {"scheduled", "waiting_batch", "retrying", "waiting_session", "waiting_capacity"}
+                if job.status in {"scheduled", "waiting_batch", "retrying", "waiting_session", "waiting_capacity", "attempting"}
                 if (parsed := _parse_time(job.next_attempt_at)) is not None
             ]
         if not next_times:
@@ -551,7 +614,7 @@ class AutoSelectionService:
         changed = False
         for job in self._jobs.values():
             end = _parse_time(job.end_at)
-            if job.is_active and end is not None and end <= now:
+            if job.is_active and job.status != "attempting" and end is not None and end <= now:
                 self._set_state(job, "expired", "选课批次已经结束，任务已停止", next_attempt_at=None)
                 changed = True
         return changed
@@ -602,13 +665,8 @@ class AutoSelectionService:
                 job.message = "程序重新启动，继续等待课程空位"
                 job.next_attempt_at = self._now().isoformat(timespec="seconds")
             elif job.status == "attempting":
-                job.status = (
-                    "waiting_capacity"
-                    if job.monitor_capacity
-                    else "retrying"
-                )
-                job.message = "程序重新启动，等待继续处理选课任务"
-                job.next_attempt_at = self._now().isoformat(timespec="seconds")
+                job.message = "正在核对上次选课提交结果"
+                job.next_attempt_at = job.next_attempt_at or self._now().isoformat(timespec="seconds")
             result[job.id] = job
         return result
 

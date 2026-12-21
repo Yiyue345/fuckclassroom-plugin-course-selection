@@ -56,7 +56,17 @@ def _selection_token_expiry(token: str, now: float) -> float:
     return expires_at if expires_at > now else now
 
 
-def _selection_access(mode: str) -> SelectionAccess:
+def _selection_access(mode: str, *, mock_base_url: str | None = None) -> SelectionAccess:
+    if mode == "mock" and mock_base_url:
+        base = mock_base_url.rstrip("/")
+        return SelectionAccess(
+            mode="mock",
+            label="开发模拟源",
+            login_url=f"{base}/student/sso/login",
+            home_url=f"{base}/student/home",
+            course_select_url=f"{base}/student/for-std/course-select",
+            api_base_url=f"{base}/course-selection-api/api/v1/student/course-select",
+        )
     if mode in {"campus", "public", "hy2"}:
         labels = {
             "campus": "校园网直连",

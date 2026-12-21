@@ -2,7 +2,7 @@ name: Test plugin
 
 on:
   push:
-    branches: ["main", "plugin-management"]
+    branches: ["main", "plugin-management", "tauri-migration"]
   pull_request:
   workflow_dispatch:
 
@@ -35,9 +35,9 @@ jobs:
               "label": "Playwright",
               "optional": False,
           }]
-          assert SpecifierSet(data["app_requires"]).contains(Version("0.2.0.dev0"), prereleases=True)
+          assert SpecifierSet(data["app_requires"]).contains(Version("0.3.0"), prereleases=True)
       - name: Check Python syntax
-        run: python -m compileall -q __init__.py plugin.py accounts.py lifecycle.py routes.py services.py settings_hooks.py worker.py assistant.py api.py automation.py browser.py catalog.py helpers.py hy2_prebuilt.py models.py proxy.py session.py scripts/build_registry_artifact.py
+        run: python -m compileall -q __init__.py plugin.py accounts.py lifecycle.py routes.py services.py settings_hooks.py worker.py assistant.py api.py automation.py browser.py catalog.py helpers.py hy2_prebuilt.py models.py proxy.py session.py scripts/build_registry_artifact.py desktop.py operations.py
       - name: Validate plugin-owned Hy2 source
         shell: bash
         run: |
@@ -77,5 +77,5 @@ jobs:
           test -f static/selection_display.js
       - name: Smoke-build Registry v1 artifact
         run: |
-          python scripts/build_registry_artifact.py 0.1.0-ci.0
-          sha256sum -c course_selection-0.1.0-ci.0.zip.sha256
+          python scripts/build_registry_artifact.py 0.3.0-ci.0
+          sha256sum -c course_selection-0.3.0-ci.0.zip.sha256

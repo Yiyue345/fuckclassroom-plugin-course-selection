@@ -40,7 +40,6 @@ async def startup(context: PluginContext) -> None:
 
 
 def shutdown(context: PluginContext) -> None:
-    context.services.get("auto_selection").stop()
     context.services.get("hy2_proxy").stop()
 
 
