@@ -1,32 +1,18 @@
 from __future__ import annotations
 
-import base64
 import json
-import re
-import threading
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
 from datetime import datetime, timezone
-from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from urllib.parse import urlparse
+from urllib.request import ProxyHandler, Request, build_opener
 
 from fuckclassroom.auth.browser_launcher import launch_chromium
-from fuckclassroom.auth.cas import (
-    LoginVerificationBroker,
-    is_sms_verification_page,
-    login_interaction_reason,
-    run_sms_verification,
-    submit_saved_credentials,
-)
-from fuckclassroom.auth.credentials import CredentialStoreError, SelectionCredentialStore, SelectionCredentials
 from fuckclassroom.core.atomic import atomic_write_text
-from fuckclassroom.core.config import AppConfig
-from .proxy import Hy2ProxyError, Hy2ProxyManager
+from .proxy import Hy2ProxyError
 from .helpers import *
 from .models import *
 
@@ -84,152 +70,6 @@ class SelectionBrowserMixin:
         self._save_browser_storage_state(context)
         self._write_session_meta(page.url)
         context.close()
-
-    def _wait_for_course_selection_ready(self, context: Any, page: Any, timeout_ms: int) -> Any:
-        deadline = time.monotonic() + max(1_000, timeout_ms) / 1000
-        last_url = page.url
-        while time.monotonic() < deadline:
-            open_pages = [item for item in context.pages if not item.is_closed()]
-            if open_pages:
-                page = open_pages[-1]
-            last_url = page.url
-            if _selection_route_ids(last_url) and self._read_selection_token(context, page):
-                return page
-            page = self._click_start_course_select(context, page)
-            page.wait_for_timeout(500)
-        if _selection_route_ids(last_url):
-            raise RuntimeError("未在选课页读取到课程选择 token：平台尚未生成选课凭证，请重新登录并进入一次选课批次")
-        raise RuntimeError("未在选课页读取到课程选择 token：没有进入具体选课批次，请重新登录后打开选课入口")
-
-    @staticmethod
-    def _read_selection_token(context: Any, page: Any) -> str:
-        try:
-            token = page.evaluate(
-                """
-                () => {
-                  const cookie = document.cookie.split(";").map((part) => part.trim())
-                    .find((part) => part.startsWith("cs-course-select-student-token="));
-                  if (cookie) return decodeURIComponent(cookie.slice(cookie.indexOf("=") + 1));
-                  for (const storage of [localStorage, sessionStorage]) {
-                    for (let index = 0; index < storage.length; index += 1) {
-                      const key = storage.key(index) || "";
-                      if (key.toLowerCase().includes("cs-course-select-student-token")) {
-                        return storage.getItem(key) || "";
-                      }
-                    }
-                  }
-                  return "";
-                }
-                """
-            )
-            if token:
-                return str(token)
-        except Exception:
-            pass
-        try:
-            for cookie in context.cookies():
-                if cookie.get("name") == "cs-course-select-student-token" and cookie.get("value"):
-                    return str(cookie["value"])
-        except Exception:
-            pass
-        return ""
-
-    def _fetch_selection_info_payload(self, context: Any, page: Any) -> dict[str, Any]:
-        route_ids = _selection_route_ids(page.url)
-        token = self._read_selection_token(context, page)
-        if not token:
-            raise RuntimeError("未在选课页读取到课程选择 token，请重新打开选课入口后刷新")
-        if route_ids is None:
-            raise RuntimeError("当前页面不是具体选课批次页面")
-        student_id, turn_id = route_ids
-        return page.evaluate(
-            """
-            async ({token, studentId, turnId}) => {
-              const apiBase = "https://bkjwtest.guet.edu.cn/course-selection-api/api/v1/student/course-select";
-              const api = async (path, options = {}) => {
-                const headers = {
-                  "Accept": "application/json, text/plain, */*",
-                  "Authorization": token,
-                  ...(options.body ? {"Content-Type": "application/json"} : {}),
-                };
-                const response = await fetch(`${apiBase}${path}`, {
-                  method: options.method || "GET",
-                  headers,
-                  body: options.body ? JSON.stringify(options.body) : undefined,
-                  credentials: "include",
-                });
-                if (!response.ok) {
-                  throw new Error(`${options.method || "GET"} ${path} 返回 ${response.status}`);
-                }
-                return response.json();
-              };
-              const readJsonStorage = (namePart) => {
-                const key = Object.keys(localStorage).find((item) => item.includes(namePart));
-                if (!key) return null;
-                try {
-                  return JSON.parse(localStorage.getItem(key));
-                } catch {
-                  return null;
-                }
-              };
-              const options = readJsonStorage("cs-course-select-options") || {};
-              const semesterId = options?.turn?.semester?.id || options?.turn?.semesterId || options?.semester?.id || null;
-              const title = document.title || "选课";
-              const [selectedLessons, queryCondition, majorPlan, repairedCourses] = await Promise.all([
-                api(`/selected-lessons/${turnId}/${studentId}`),
-                api(`/query-condition/${turnId}`),
-                api(`/major-plan/${turnId}/${studentId}`),
-                api(`/repaired-courses/${turnId}/${studentId}`),
-              ]);
-              const requestBody = {
-                turnId,
-                studentId,
-                semesterId,
-                pageNo: 1,
-                pageSize: 1000,
-                courseNameOrCode: "",
-                lessonNameOrCode: "",
-                teacherNameOrCode: "",
-                week: "",
-                grade: "",
-                departmentId: "",
-                majorId: "",
-                adminclassId: "",
-                campusId: "",
-                openDepartmentId: "",
-                courseTypeId: "",
-                coursePropertyId: "",
-                canSelect: 1,
-                _canSelect: "可选",
-                creditGte: null,
-                creditLte: null,
-                hasCount: null,
-                ids: null,
-                substitutedCourseId: null,
-                courseSubstitutePoolId: null,
-                sortField: "course",
-                sortType: "ASC",
-              };
-              const queryLessons = await api(`/query-lesson/${studentId}/${turnId}`, {method: "POST", body: requestBody});
-              const lessonIds = ((queryLessons.data && queryLessons.data.lessons) || []).map((lesson) => lesson.id).filter(Boolean);
-              const stdCount = lessonIds.length
-                ? await api(`/std-count?lessonIds=${lessonIds.join(",")}`)
-                : {data: {}};
-              return {
-                title,
-                turnId,
-                studentId,
-                selectedLessons,
-                queryCondition,
-                majorPlan,
-                repairedCourses,
-                queryLessons,
-                stdCount,
-              };
-            }
-            """,
-            {"token": token, "studentId": student_id, "turnId": turn_id},
-        )
 
     def _normalize_selection_info(self, raw_info: dict[str, Any]) -> dict[str, Any]:
         selected_ids = _extract_selected_lesson_ids(raw_info.get("selectedLessons"))

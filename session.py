@@ -1,29 +1,19 @@
 from __future__ import annotations
 
-import base64
-import json
-import re
-import threading
 import time
-from dataclasses import asdict
 from datetime import datetime, timezone
-from http.cookiejar import Cookie, CookieJar
-from pathlib import Path
+from http.cookiejar import CookieJar
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from urllib.parse import urlencode, urlparse
+from urllib.request import HTTPCookieProcessor, ProxyHandler, build_opener
 
 from fuckclassroom.auth.cas import (
-    LoginVerificationBroker,
     is_sms_verification_page,
     login_interaction_reason,
     run_sms_verification,
     submit_saved_credentials,
 )
-from fuckclassroom.auth.credentials import CredentialStoreError, SelectionCredentialStore, SelectionCredentials
-from fuckclassroom.core.config import AppConfig
-from .proxy import Hy2ProxyError, Hy2ProxyManager
+from fuckclassroom.auth.credentials import CredentialStoreError, SelectionCredentials
 from .helpers import *
 from .models import *
 
@@ -747,23 +737,6 @@ class SelectionSessionMixin:
         page.wait_for_timeout(2_000)
         self._query_course_in_page(page, target)
         _report(progress, 55, "查询已提交，正在等待课程列表")
-        page.wait_for_timeout(3_000)
-        return page
-
-    def _prepare_selected_lessons_page(
-        self,
-        context: Any,
-        page: Any,
-        progress: ProgressCallback | None,
-        timeout_ms: int,
-    ) -> Any:
-        page.goto(JW_WEBVPN_COURSE_SELECT_URL, wait_until="domcontentloaded", timeout=timeout_ms)
-        _report(progress, 20, "正在进入选课批次")
-        page.wait_for_timeout(2_000)
-        page = self._click_start_course_select(context, page)
-        _report(progress, 35, "正在切换到已选课程")
-        page.wait_for_timeout(2_000)
-        _click_text_in_page(page, "已选课程")
         page.wait_for_timeout(3_000)
         return page
 

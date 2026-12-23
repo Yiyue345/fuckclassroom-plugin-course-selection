@@ -1,18 +1,8 @@
 from __future__ import annotations
 
-import base64
-import json
-import re
 import threading
-import time
-from dataclasses import asdict
-from datetime import datetime, timezone
-from http.cookiejar import Cookie, CookieJar
-from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from fuckclassroom.auth.cas import LoginVerificationBroker
 from fuckclassroom.auth.credentials import SelectionCredentialStore

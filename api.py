@@ -1,30 +1,16 @@
 from __future__ import annotations
 
-import base64
 import json
-import re
-import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from http.cookiejar import Cookie, CookieJar
-from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
-from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from urllib.parse import urlencode
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
-from fuckclassroom.auth.cas import (
-    LoginVerificationBroker,
-    is_sms_verification_page,
-    login_interaction_reason,
-    run_sms_verification,
-    submit_saved_credentials,
-)
-from fuckclassroom.auth.credentials import CredentialStoreError, SelectionCredentialStore, SelectionCredentials
-from fuckclassroom.core.atomic import atomic_write_text
-from fuckclassroom.core.config import AppConfig
-from .proxy import Hy2ProxyError, Hy2ProxyManager
+from .proxy import Hy2ProxyError
 from .helpers import *
 from .models import *
 
