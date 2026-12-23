@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from .models import CourseSelectionApiError, SELECTION_INFO_VIEWS, SelectionTarget
-from .catalog import query_legacy_catalog
+from .catalog_view import query_legacy_catalog
 from .operations import (
     _login_and_refresh_selection_info,  # legacy import
     _resolve_catalog_queue_batch,  # legacy import

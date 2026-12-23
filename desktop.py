@@ -16,7 +16,7 @@ from .helpers import _is_sensitive_key
 from .models import JW_INTERNAL_HOST
 from .proxy import Hy2ProxyError
 from fuckclassroom.plugins.rpc import PluginRpcError, PluginRpcInvalidParams
-from .catalog import CatalogSnapshot, annotate_courses
+from .catalog_view import CatalogSnapshot, annotate_courses
 from .operations import (
     queue_catalog_course,
     queue_info_course,
@@ -26,15 +26,21 @@ from .operations import (
     start_info_refresh,
     start_login,
 )
+from .services import SelectionTaskTracker, _clean_worker_error
 from .settings_hooks import apply_settings
 
 API_PREFIX = "/api/v1/plugins/course_selection"
 
 
 def public_session(status):
-    message = status.message
+    message = str(status.message or "")
     if status.is_valid is False and "无效：" in message:
         message = message.partition("无效：")[0] + "无效，请重新登录"
+    message = (
+        message.replace("WebVPN/", "")
+        .replace("当前使用WebVPN，", "")
+        .replace("当前使用 WebVPN，", "")
+    )
     return {
         "is_saved": status.is_saved,
         "is_valid": status.is_valid,
@@ -144,7 +150,24 @@ def selection_overview(services):
     }
 
 
-def _task_payload(task):
+def _task_tracker(services) -> SelectionTaskTracker:
+    tracker = services.maybe("course_selection_task_tracker")
+    if tracker is None:
+        tracker = SelectionTaskTracker()
+        services.add("course_selection_task_tracker", tracker)
+    return tracker
+
+
+def _clean_task_error(error: object) -> str | None:
+    if not error:
+        return None
+    cleaned = _clean_worker_error(str(error))
+    return cleaned or None
+
+
+def _task_payload(task, services=None):
+    if services is not None:
+        _task_tracker(services).record(task.id)
     return {"ok": True, "task": {
         "id": task.id, "title": task.title, "status": task.status, "progress": task.progress,
         "created_at": task.created_at, "updated_at": task.updated_at,
@@ -211,7 +234,7 @@ def _refresh_info(services, body):
     return _task_payload(start_info_refresh(
         services.get("course_selection"), services.get("task_manager"),
         body.view, body.batch_key.strip(),
-    ))
+    ), services)
 
 
 def build_desktop_router(context):
@@ -232,11 +255,14 @@ def build_desktop_router(context):
     def login(body: LoginOptions | None = None):
         return _task_payload(start_login(
             selection, tasks, force_interactive=True if body is None else body.force_interactive,
-        ))
+        ), services)
 
     @router.post("/auth/verify")
     def verify():
-        return _task_payload(tasks.start("验证本科教务会话", lambda progress: _verify_selection(selection, progress)))
+        return _task_payload(
+            tasks.start("验证本科教务会话", lambda progress: _verify_selection(selection, progress)),
+            services,
+        )
 
     @router.post("/auth/logout")
     def logout():
@@ -270,14 +296,31 @@ def build_desktop_router(context):
         def run(progress):
             selection.capture_interfaces_for_web(progress=progress, duration_seconds=duration_seconds)
             return "/selection/captures"
-        return _task_payload(tasks.start("抓取选课接口", run))
+        return _task_payload(tasks.start("抓取选课接口", run), services)
+
+    @router.get("/tasks/{task_id}")
+    def task_status(task_id: str):
+        if not _task_tracker(services).contains(task_id):
+            raise HTTPException(404, "选课任务不存在")
+        job = tasks.as_dict(task_id)
+        if not job:
+            raise HTTPException(404, "选课任务不存在")
+        status = str(job.get("status") or "")
+        return {
+            "id": job["id"],
+            "title": job.get("title") or "",
+            "status": status,
+            "progress": job.get("progress", 0),
+            "message": job.get("message") or "",
+            "error": _clean_task_error(job.get("error")) if status == "failed" else None,
+        }
 
     @router.get("/operations/{task_id}")
     def operation(task_id: str):
         job = tasks.as_dict(task_id)
         if not job or job["title"] not in {"选择缓存课程", "退选缓存课程"}:
             raise HTTPException(404, "选课任务不存在")
-        return {"status": job["status"], "error": job.get("error")}
+        return {"status": job["status"], "error": _clean_task_error(job.get("error"))}
 
     @router.get("/counts")
     def live_counts():
@@ -294,7 +337,7 @@ def build_desktop_router(context):
                 body.lesson_id, progress=progress, result_url=result_url,
             ),
         )
-        return _task_payload(task)
+        return _task_payload(task, services)
 
     @router.post("/info/drop")
     def drop_lesson(body: LessonActionOptions):
@@ -307,7 +350,7 @@ def build_desktop_router(context):
                 body.lesson_id, progress=progress, result_url=result_url,
             ),
         )
-        return _task_payload(task)
+        return _task_payload(task, services)
 
     @router.get("/info/{view_key}")
     def info_view(view_key: str):
@@ -371,7 +414,7 @@ def build_desktop_router(context):
                 # Do not publish worker exceptions that may contain upstream values.
                 raise RuntimeError("全校开课刷新失败，请检查教务会话后重试") from exc
 
-        return _task_payload(tasks.start("刷新全校开课", work))
+        return _task_payload(tasks.start("刷新全校开课", work), services)
 
     @router.get("/auto-selection")
     def list_jobs():

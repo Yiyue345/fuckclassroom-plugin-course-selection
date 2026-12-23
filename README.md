@@ -13,7 +13,7 @@ FuckClassroom 的独立本科选课插件，插件 ID 为 `course_selection`。
 
 ## 依赖
 
-- FuckClassroom: `>=0.1,<0.3`
+- FuckClassroom: `>=0.3.0.dev0`
 - Plugin API: `1`
 - Required host plugin: `core_ui`
 - Python dependency: `playwright>=1.45`

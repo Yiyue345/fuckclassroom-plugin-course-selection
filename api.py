@@ -459,17 +459,17 @@ class SelectionApiMixin:
                 final_url = str(response.geturl())
         except HTTPError as exc:
             if exc.code in (401, 403):
-                raise CourseSelectionApiError(f"教务接口返回 {exc.code}，请重新登录 WebVPN") from exc
+                raise CourseSelectionApiError(f"教务接口返回 {exc.code}，请重新登录教务") from exc
             raise CourseSelectionApiError(f"教务接口请求失败：HTTP {exc.code}") from exc
         except URLError as exc:
-            raise CourseSelectionApiError(f"无法访问 WebVPN 教务接口：{exc.reason}") from exc
+            raise CourseSelectionApiError(f"无法访问教务接口：{exc.reason}") from exc
 
         preview = content[:5000].decode("utf-8", errors="ignore").lower()
         combined = f"{final_url} {preview}"
         if any(marker in combined for marker in ("authserver/login", "统一身份认证", "cas/login")):
-            raise CourseSelectionApiError("WebVPN/教务会话已失效，请重新登录")
+            raise CourseSelectionApiError("教务会话已失效，请重新登录")
         if any(marker in combined for marker in ("wengine-auth-failed", "access forbidden", "访问出错 - 403")):
-            raise CourseSelectionApiError("WebVPN 网关拒绝访问，请重新登录或稍后再试")
+            raise CourseSelectionApiError("教务网关拒绝访问，请重新登录或稍后再试")
         return content, content_type, final_url
 
     def _persist_selection_cookies(self, jar: CookieJar) -> None:
@@ -502,7 +502,7 @@ class SelectionApiMixin:
         student_id: int | None = None,
         turn_id: int | None = None,
     ) -> str:
-        _report(progress, 5, "正在读取 WebVPN 会话")
+        _report(progress, 5, "正在读取教务会话")
         timeout_seconds = max(5.0, min(timeout_ms / 1000, 60.0))
         try:
             raw_info, batch = self._run_with_session_recovery(
@@ -535,7 +535,7 @@ class SelectionApiMixin:
         cache_payload["batches"] = raw_info.get("batches", [])
         self._write_selection_info(cache_payload)
         self._write_session_meta(batch.url)
-        self._write_session_check(_session_check(True, "WebVPN/选课接口会话有效", batch.url))
+        self._write_session_check(_session_check(True, "选课接口会话有效", batch.url))
         total = sum(len(value) for value in cache_payload.get("sections", {}).values())
         _report(progress, 100, f"已通过接口缓存 {total} 条选课信息")
         return result_url
@@ -587,7 +587,7 @@ class SelectionApiMixin:
             counts.update(_extract_count_map(payload))
 
         self._persist_selection_cookies(jar)
-        self._write_session_check(_session_check(True, "WebVPN/选课接口会话有效", batch.url))
+        self._write_session_check(_session_check(True, "选课接口会话有效", batch.url))
         return {
             "updated_at": _local_now(),
             "courses": {
@@ -680,7 +680,7 @@ class SelectionApiMixin:
             self._persist_selection_cookies(jar)
             self._write_session_meta(batch.url)
             self._write_session_check(
-                _session_check(True, "WebVPN/选课接口会话有效", batch.url)
+                _session_check(True, "选课接口会话有效", batch.url)
             )
             return {
                 "selected_count": selected_count,
@@ -709,7 +709,7 @@ class SelectionApiMixin:
         action_label = "退课" if action == "drop" else "选课"
         timeout_seconds = max(5.0, min(timeout_ms / 1000, 60.0))
         responses: list[dict[str, Any]] = []
-        _report(progress, 5, "正在读取 WebVPN 会话")
+        _report(progress, 5, "正在读取教务会话")
         try:
             opener, jar = self._selection_http_client()
             _report(progress, 12, "正在获取选课授权")
@@ -771,7 +771,7 @@ class SelectionApiMixin:
                 message = f"{message}，但本地课程状态更新失败：{exc}"
             self._persist_selection_cookies(jar)
             self._write_session_meta(batch.url)
-            self._write_session_check(_session_check(True, "WebVPN/选课接口会话有效", batch.url))
+            self._write_session_check(_session_check(True, "选课接口会话有效", batch.url))
             if record_result:
                 self._write_selection_action_result(
                     self._build_action_result(action, course, "接口提交", responses, status="成功", fallback_message=message)

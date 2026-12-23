@@ -53,6 +53,7 @@ def clear_session(context: PluginContext):
 
 def build_plugin() -> PluginSpec:
     return PluginSpec(
+        requires=("core_ui",),
         id="course_selection",
         ui_assets=(
             UIAsset("selection_display.js?v=20260930-2", pages=("selection_info", "selection_selected", "selection_catalog")),
