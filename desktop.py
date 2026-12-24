@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import re
 import socket
 from typing import Literal
 from urllib.parse import urlsplit
@@ -162,6 +163,8 @@ def _clean_task_error(error: object) -> str | None:
     if not error:
         return None
     cleaned = _clean_worker_error(str(error))
+    if re.search(r"(?:https?://|webvpn|guet\.edu\.cn)", cleaned, re.IGNORECASE):
+        return "教务系统请求失败，请检查网络和登录状态后重试"
     return cleaned or None
 
 
@@ -311,7 +314,7 @@ def build_desktop_router(context):
             "title": job.get("title") or "",
             "status": status,
             "progress": job.get("progress", 0),
-            "message": job.get("message") or "",
+            "message": _clean_task_error(job.get("message")) or "",
             "error": _clean_task_error(job.get("error")) if status == "failed" else None,
         }
 
